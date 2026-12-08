@@ -7928,6 +7928,10 @@ namespace cell
             // chat 模板变量、非标准采样参数之类留的通用口子 —— 核心不认识「本地服务」，
             // 也就不必为每个服务端的怪癖改一次核心。只对 openai-chat 方言生效。
             nlohmann::json extra_body = nlohmann::json::object();
+            // 思考开关的方言："qwen" 时把 think_level 翻译成 enable_thinking /
+            // reasoning_effort 合入请求体（Qwen 系模板按这两个键决定是否预填
+            // <think></think>）；其它值保持原样，不向不认识这些字段的服务端发。
+            std::string think_style;
 
             // derive api_style from legacy style field; called after construction when api_style is not set
             void normalize_api_style()
@@ -8003,6 +8007,8 @@ namespace cell
                     j["proxy"] = proxy;
                 if (!extra_body.empty())
                     j["extra_body"] = extra_body;
+                if (!think_style.empty())
+                    j["think_style"] = think_style;
                 return j;
             }
             static provider_entry from_json(const nlohmann::json &j)
@@ -8016,9 +8022,71 @@ namespace cell
                 e.proxy = jstr(j, "proxy", "");
                 if (j.contains("extra_body") && j["extra_body"].is_object())
                     e.extra_body = j["extra_body"];
+                e.think_style = jstr(j, "think_style", "");
                 if (e.api_style.empty())
                     e.normalize_api_style();
                 return e;
+            }
+            // 把 cell 的 think_level（0=off，1..4=low..max）翻译成该 provider 处理
+            // 思考开关的方言字段，供请求体合并。think_style 为空时返回空对象：
+            // 不认识这些字段的服务端维持旧行为（Anthropic 走原生 thinking 参数，
+            // 不需要 think_style）。
+            nlohmann::json think_body_chat(int think_level) const
+            {
+                nlohmann::json o = nlohmann::json::object();
+                int level = think_level < 0 ? 0 : (think_level > 4 ? 4 : think_level);
+                if (think_style == "qwen")
+                {
+                    static const char *efforts[5] = {"none", "low", "high", "high", "xhigh"};
+                    o["enable_thinking"] = level > 0;
+                    o["reasoning_effort"] = efforts[level];
+                }
+                else if (think_style == "openai")
+                {
+                    static const char *efforts[5] = {"none", "low", "medium", "high", "high"};
+                    o["reasoning_effort"] = efforts[level];
+                }
+                else if (think_style == "deepseek")
+                {
+                    if (level == 0)
+                        o["thinking"] = {{"type", "disabled"}};
+                    else
+                    {
+                        static const char *efforts[5] = {"", "low", "high", "high", "max"};
+                        o["thinking"] = {{"type", "enabled"}};
+                        o["reasoning_effort"] = efforts[level];
+                    }
+                }
+                return o;
+            }
+            nlohmann::json think_body_responses(int think_level) const
+            {
+                nlohmann::json o = nlohmann::json::object();
+                int level = think_level < 0 ? 0 : (think_level > 4 ? 4 : think_level);
+                if (think_style == "qwen")
+                {
+                    static const char *efforts[5] = {"none", "low", "high", "high", "xhigh"};
+                    o["reasoning"] = {{"effort", efforts[level]}};
+                }
+                else if (think_style == "openai")
+                {
+                    // summary=auto：Responses 的 reasoning 默认只回加密内容，显式
+                    // 要摘要才能把思考文本流回客户端。
+                    static const char *efforts[5] = {"none", "low", "medium", "high", "high"};
+                    o["reasoning"] = {{"effort", efforts[level]}, {"summary", "auto"}};
+                }
+                else if (think_style == "deepseek")
+                {
+                    if (level == 0)
+                        o["thinking"] = {{"type", "disabled"}};
+                    else
+                    {
+                        static const char *efforts[5] = {"", "low", "high", "high", "max"};
+                        o["thinking"] = {{"type", "enabled"}};
+                        o["reasoning"] = {{"effort", efforts[level]}};
+                    }
+                }
+                return o;
             }
         };
         // 旧版本把内置默认句持久化进了配置（config.json 的 "system"）：读到它
@@ -17336,6 +17404,9 @@ namespace cell
         private:
             const std::string api_base;
             std::string proxy_;
+            // 思考开关等方言字段（reasoning/thinking），按 provider 的 think_style
+            // 每次请求前设置；空对象 = 不发。
+            nlohmann::json extra_body_ = nlohmann::json::object();
             // see OpenAI: one cached client per base, shared across threads
             std::mutex mu_;
             CURL *curl = curl_easy_init();
@@ -17517,7 +17588,8 @@ namespace cell
 
             // build request body for Responses API
         public:
-            static nlohmann::json body(const std::string &model, const nlohmann::json &messages, const nlohmann::json &tools, bool stream)
+            static nlohmann::json body(const std::string &model, const nlohmann::json &messages, const nlohmann::json &tools, bool stream,
+                                       const nlohmann::json &extra = nlohmann::json::object())
             {
                 auto [input, instructions] = convert_input(messages);
                 nlohmann::json b;
@@ -17533,6 +17605,9 @@ namespace cell
                 // store=false: the client manages its own transcript, so the server
                 // must not retain the response (the API default is to store it)
                 b["store"] = false;
+                if (extra.is_object())
+                    for (auto &[k, v] : extra.items())
+                        b[k] = v;
                 return b;
             }
 
@@ -17611,6 +17686,11 @@ namespace cell
                 std::lock_guard<std::mutex> lk(mu_);
                 proxy_ = std::move(proxy);
             }
+            void set_extra_body(nlohmann::json x)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                extra_body_ = std::move(x);
+            }
 
             bool chat(const encrypt::secure_string &api_key, const std::string &model, const nlohmann::json &messages, const nlohmann::json &tools, nlohmann::json &reply, nlohmann::json &tool_calls, nlohmann::json &usage, std::string &err, long *http_status = nullptr)
             {
@@ -17620,7 +17700,7 @@ namespace cell
                 std::string buf;
                 std::string url = api_base + "/responses";
                 std::vector<std::string> hdrs = bearer_headers(api_key);
-                if (!post_json(curl, url, proxy_, hdrs, body(model, messages, tools, false), buf, err, http_status))
+                if (!post_json(curl, url, proxy_, hdrs, body(model, messages, tools, false, extra_body_), buf, err, http_status))
                     return false;
                 try
                 {
@@ -17637,7 +17717,6 @@ namespace cell
 
             bool chat_stream(const encrypt::secure_string &api_key, const std::string &model, const nlohmann::json &messages, const nlohmann::json &tools, net::StreamCallback on_token, net::StreamCallback on_reason, nlohmann::json &reply, nlohmann::json &tool_calls, nlohmann::json &usage, std::string &err, net::XferCallback on_xfer = nullptr, void *xfer_data = nullptr, long *http_status = nullptr)
             {
-                (void)on_reason; // Responses API uses encrypted reasoning, not plaintext deltas
                 std::lock_guard<std::mutex> lk(mu_);
                 tool_calls = nlohmann::json::array();
                 usage = nlohmann::json::object();
@@ -17789,6 +17868,8 @@ namespace cell
                             {
                                 const std::string &t = ev["delta"].get_ref<const std::string &>();
                                 reasoning.append(t);
+                                if (on_reason)
+                                    on_reason(std::span<const char>(t));
                             }
                         }
                         else if (type == "response.function_call_arguments.delta")
@@ -17825,7 +17906,7 @@ namespace cell
                     sse_feed(sse_buf, sse_base, data, handle, &saw_done);
                 };
                 std::vector<std::string> hdrs = bearer_headers(api_key);
-                bool ok = stream_post(curl, url, proxy_, hdrs, body(model, messages, tools, true), std::move(cb), on_xfer, xfer_data, http_status, sse_buf, sse_base, stream_err, err);
+                bool ok = stream_post(curl, url, proxy_, hdrs, body(model, messages, tools, true, extra_body_), std::move(cb), on_xfer, xfer_data, http_status, sse_buf, sse_base, stream_err, err);
                 // a gateway that ignores "stream": true answers with one plain
                 // JSON response: parse it instead of dropping the whole body
                 bool json_fallback = false;
@@ -18065,6 +18146,35 @@ namespace cell
                             for (auto &blk : content)
                                 if (!(blk.is_object() && (blk.value("type", "") == "thinking" || blk.value("type", "") == "redacted_thinking")))
                                     filtered.push_back(blk);
+                            nlohmann::json copy = *cur;
+                            copy["content"] = std::move(filtered);
+                            converted = std::move(copy);
+                            cur = &converted;
+                        }
+                    }
+                    // a turn interrupted mid-thought persists its thinking text but
+                    // never receives the signature (that delta only arrives when the
+                    // block closes); replaying such a block is rejected, so drop it
+                    if (think_enabled && cur->value("role", "") == "assistant" &&
+                        cur->contains("content") && (*cur)["content"].is_array())
+                    {
+                        auto unsigned_think = [](const nlohmann::json &blk)
+                        {
+                            return blk.is_object() && blk.value("type", "") == "thinking" &&
+                                   (!blk.contains("signature") || !blk["signature"].is_string() ||
+                                    blk["signature"].get_ref<const std::string &>().empty());
+                        };
+                        bool bad = false;
+                        for (auto &blk : (*cur)["content"])
+                            bad = bad || unsigned_think(blk);
+                        if (bad)
+                        {
+                            nlohmann::json filtered = nlohmann::json::array();
+                            for (auto &blk : (*cur)["content"])
+                                if (!unsigned_think(blk))
+                                    filtered.push_back(blk);
+                            if (filtered.empty())
+                                continue; // nothing replayable left
                             nlohmann::json copy = *cur;
                             copy["content"] = std::move(filtered);
                             converted = std::move(copy);
@@ -20720,6 +20830,26 @@ details{break-inside:avoid}
                 "input length and max_tokens",
                 "above the model's maximum",
                 "token limit",
+                // llama.cpp / llama-server
+                "exceeds the available context size",
+                "exceeds the context size",
+                // Gemini / Vertex
+                "exceeds the maximum number of tokens",
+                "input token count exceeds",
+                // vLLM / SGLang / TGI wording variants
+                "maximum prompt length",
+                "prompt too long",
+                "context is too long",
+                "exceeds context length",
+                "exceed max context",
+                "input tokens exceed",
+                "total tokens exceed",
+                "reduce the input",
+                // 国内网关的中文报错
+                "上下文长度",
+                "上下文窗口",
+                "超过最大长度",
+                "输入过长",
             };
             for (auto ph : phrases)
                 if (lower.contains(ph))
@@ -21188,6 +21318,16 @@ details{break-inside:avoid}
                 sess = nlohmann::json::object();
             sess["model"] = model;
             bump(sess);
+            // per-model breakdown inside the session: a session that switched
+            // models must not charge its whole history to the last one, and the
+            // workspace view needs to know which models a workspace spent on
+            auto &sess_models = sess["models"];
+            if (!sess_models.is_object())
+                sess_models = nlohmann::json::object();
+            auto &sm = sess_models[model];
+            if (!sm.is_object())
+                sm = nlohmann::json::object();
+            bump(sm);
             auto &m = j["models"][model];
             if (!m.is_object())
                 m = nlohmann::json::object();
@@ -30057,6 +30197,12 @@ static int run_selftest()
                  "overflow: Anthropic phrase is recognized");
         R.expect(cell::chat::is_context_overflow("This model's maximum context window exceeded"),
                  "overflow: Responses phrase is recognized");
+        R.expect(cell::chat::is_context_overflow("the request exceeds the available context size"),
+                 "overflow: llama.cpp phrase is recognized");
+        R.expect(cell::chat::is_context_overflow("Input token count exceeds the maximum number of tokens"),
+                 "overflow: Gemini phrase is recognized");
+        R.expect(cell::chat::is_context_overflow("输入长度超过了模型的上下文长度限制"),
+                 "overflow: 中文报错被识别");
         R.expect(!cell::chat::is_context_overflow("connection reset by peer") &&
                      !cell::chat::is_context_overflow(""),
                  "overflow: unrelated errors are not matches");
@@ -30416,6 +30562,9 @@ static int run_selftest()
     R.expect(stats_json["models"]["anthropic:claude-x"].value("input_tokens", 0LL) == 3, "stats tokens");
     R.expect(stats_json["models"]["openai:gpt-4o"].value("total_tokens", 0LL) == 15, "stats total_tokens recorded");
     R.expect(stats_json["sessions"]["sess-A"].value("total_tokens", 0LL) == 15, "stats session total_tokens recorded");
+    R.expect(stats_json["sessions"]["sess-A"]["models"]["openai:gpt-4o"].value("requests", 0LL) == 2 &&
+                 stats_json["sessions"]["sess-A"]["models"]["openai:gpt-4o"].value("total_tokens", 0LL) == 15,
+             "stats per-session per-model breakdown");
     cell::stats::add("sess-rm", "openai:gpt-4o", 10, 5, 2, 1, 3, 1);
     R.expect(cell::stats::load()["sessions"].contains("sess-rm"), "stats record added");
     cell::stats::remove("sess-rm");
@@ -31286,6 +31435,7 @@ namespace cell
                     const nlohmann::json &tools = override_tools ? *override_tools : (with_tools ? selected : no_tools);
                     auto &client = cache_.r(p.base);
                     client.set_proxy(p.proxy);
+                    client.set_extra_body(p.think_body_responses(think_level));
                     if (stream)
                         return client.chat_stream(key, model, msgs, tools, std::move(on_tok), std::move(on_reason), reply, tc, usage, err, on_xfer, xfer_data, http_status);
                     return client.chat(key, model, msgs, tools, reply, tc, usage, err, http_status);
@@ -31295,7 +31445,11 @@ namespace cell
                 const nlohmann::json &tools = override_tools ? *override_tools : (with_tools ? selected : no_tools);
                 auto &client = cache_.o(p.base);
                 client.set_proxy(p.proxy);
-                client.set_extra_body(p.extra_body);
+                nlohmann::json extra = p.extra_body.is_object() ? p.extra_body : nlohmann::json::object();
+                nlohmann::json think = p.think_body_chat(think_level);
+                for (auto &[k, v] : think.items())
+                    extra[k] = v; // think_style 的方言字段覆盖同名透传键
+                client.set_extra_body(std::move(extra));
                 if (stream)
                     return client.chat_stream(key, model, msgs, tools, std::move(on_tok), std::move(on_reason), reply, tc, usage, err, on_xfer, xfer_data, http_status);
                 return client.chat(key, model, msgs, tools, reply, tc, usage, err, http_status);
@@ -31547,22 +31701,29 @@ namespace cell
                 {
                     auto client = std::make_shared<cell::llm::OpenAIResponses>(base);
                     client->set_proxy(proxy);
-                    return [client, secret, no_tools](const std::string &model, int,
-                                                      const nlohmann::json &msgs, const nlohmann::json *tools,
-                                                      nlohmann::json &reply, nlohmann::json &tc,
-                                                      nlohmann::json &usage, std::string &err) -> bool
+                    const cell::config::provider_entry pe = p;
+                    return [client, secret, no_tools, pe](const std::string &model, int think_level,
+                                                          const nlohmann::json &msgs, const nlohmann::json *tools,
+                                                          nlohmann::json &reply, nlohmann::json &tc,
+                                                          nlohmann::json &usage, std::string &err) -> bool
                     {
+                        client->set_extra_body(pe.think_body_responses(think_level));
                         return client->chat(secret, model, msgs, tools ? *tools : no_tools, reply, tc, usage, err);
                     };
                 }
                 auto client = std::make_shared<cell::llm::OpenAI>(base);
                 client->set_proxy(proxy);
-                client->set_extra_body(p.extra_body);
-                return [client, secret, no_tools](const std::string &model, int,
-                                                  const nlohmann::json &msgs, const nlohmann::json *tools,
-                                                  nlohmann::json &reply, nlohmann::json &tc,
-                                                  nlohmann::json &usage, std::string &err) -> bool
+                const cell::config::provider_entry pe = p;
+                return [client, secret, no_tools, pe](const std::string &model, int think_level,
+                                                      const nlohmann::json &msgs, const nlohmann::json *tools,
+                                                      nlohmann::json &reply, nlohmann::json &tc,
+                                                      nlohmann::json &usage, std::string &err) -> bool
                 {
+                    nlohmann::json extra = pe.extra_body.is_object() ? pe.extra_body : nlohmann::json::object();
+                    nlohmann::json think = pe.think_body_chat(think_level);
+                    for (auto &[k, v] : think.items())
+                        extra[k] = v;
+                    client->set_extra_body(std::move(extra));
                     return client->chat(secret, model, msgs, tools ? *tools : no_tools, reply, tc, usage, err);
                 };
             };
@@ -31622,74 +31783,113 @@ namespace cell
         // run one summarization request via the compression model (or session
         // model) and return the summary text; empty on failure (caller falls back).
         // `used_model` (optional) receives the "provider:model" that answered.
+        // A single transient provider error used to abort the whole compaction,
+        // which left the context oversized and made the next turn hit the same
+        // wall — so transient failures are retried, and a compression provider
+        // that cannot answer falls back to the session model.
         std::string runner::summarize_part(const std::string &instruction, const std::string &body,
                                            const std::string &label, const std::string &stream_header,
                                            const events &ev, std::string *used_model)
         {
             auto &log = cell::sys::logger::instance();
-            const cell::config::provider_entry *p = nullptr;
-            std::string model;
+            struct target
+            {
+                const cell::config::provider_entry *p;
+                std::string model;
+            };
+            std::vector<target> targets;
             if (!cfg_.compact_provider.empty())
             {
                 int pi = cell::config::find(cfg_, cfg_.compact_provider);
                 if (pi < 0)
-                {
                     log.warn("ctx", std::format("compact provider '{}' not registered, falling back to session model", cfg_.compact_provider));
-                    p = cfg_.current_provider_entry();
-                    model = cfg_.current_model;
-                }
                 else
-                {
-                    p = &cfg_.providers[(size_t)pi];
-                    model = cfg_.compact_model.empty() ? cfg_.current_model : cfg_.compact_model;
-                }
+                    targets.push_back({&cfg_.providers[(size_t)pi],
+                                       cfg_.compact_model.empty() ? cfg_.current_model : cfg_.compact_model});
             }
-            else
-            {
-                p = cfg_.current_provider_entry();
-                model = cfg_.current_model;
-            }
-            if (!p || model.empty())
-                return "";
-            cell::encrypt::secure_string key = resolve_provider_key(*p, vault_);
-            if (key.empty())
+            const cell::config::provider_entry *sp = cfg_.current_provider_entry();
+            if (sp && !cfg_.current_model.empty() &&
+                !(targets.size() == 1 && targets[0].p == sp && targets[0].model == cfg_.current_model))
+                targets.push_back({sp, cfg_.current_model});
+            if (targets.empty())
                 return "";
             nlohmann::json prompt = nlohmann::json::array();
             const std::string safe_body = cell::text::utf8_safe(body);
             prompt.push_back({{"role", "user"},
                               {"content", std::format("{}\n\n{}", instruction, safe_body)}});
-            nlohmann::json reply, tc, usage;
-            std::string err;
-            log.info("ctx", std::format("summarizing {} via={}:{} chars={} tools=off", label, p->name, model, body.size()));
-            if (ev.on_status && !stream_header.empty())
-                ev.on_status(stream_header);
-            auto t0 = cell::sys::detail::clock::now();
-            ++llm_requests_;
-            cell::net::StreamCallback stream_cb = [&ev](std::span<const char> data)
+            constexpr int kSummarizeAttempts = 3;
+            bool announced = false;
+            for (auto &tg : targets)
             {
-                if (!data.empty() && ev.on_summary)
-                    ev.on_summary(std::string_view(data.data(), data.size()));
-            };
-            if (!do_chat(*p, key, model, prompt, true, std::move(stream_cb), nullptr, nullptr, reply, tc, usage, err, false, 0))
-            {
-                log.warn("ctx", std::format("summarization_failed part={} err={}", label, err.empty() ? "n/a" : err));
-                return "";
+                if (!tg.p || tg.model.empty())
+                    continue;
+                cell::encrypt::secure_string key = resolve_provider_key(*tg.p, vault_);
+                if (key.empty())
+                {
+                    log.warn("ctx", std::format("summarization_skipped part={} via={}:{} err=no api key",
+                                                label, tg.p->name, tg.model));
+                    continue;
+                }
+                for (int attempt = 0; attempt < kSummarizeAttempts; attempt++)
+                {
+                    if (attempt > 0)
+                    {
+                        // 2s then 4s: enough for a throttled or restarting
+                        // provider, short enough not to stall a compaction
+                        const int delay_ms = 2000 << (attempt - 1);
+                        if (ev.on_status)
+                            ev.on_status(std::format("[compaction] retrying the {} summary in {}s (attempt {}/{})",
+                                                     label, delay_ms / 1000, attempt + 1, kSummarizeAttempts));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+                    }
+                    nlohmann::json reply, tc, usage;
+                    std::string err;
+                    long http_status = 0;
+                    log.info("ctx", std::format("summarizing {} via={}:{} chars={} tools=off attempt={}/{}",
+                                                label, tg.p->name, tg.model, body.size(), attempt + 1, kSummarizeAttempts));
+                    if (ev.on_status && !stream_header.empty() && !announced)
+                    {
+                        announced = true;
+                        ev.on_status(stream_header);
+                    }
+                    auto t0 = cell::sys::detail::clock::now();
+                    ++llm_requests_;
+                    cell::net::StreamCallback stream_cb = [&ev](std::span<const char> data)
+                    {
+                        if (!data.empty() && ev.on_summary)
+                            ev.on_summary(std::string_view(data.data(), data.size()));
+                    };
+                    const bool ok = do_chat(*tg.p, key, tg.model, prompt, true, std::move(stream_cb), nullptr, nullptr,
+                                            reply, tc, usage, err, false, 0, nullptr, nullptr, &http_status);
+                    std::string summary = ok ? reply_text(reply) : std::string();
+                    if (summary.empty())
+                    {
+                        // an accepted request that came back blank is as transient
+                        // as a dropped connection: the same prompt usually answers
+                        if (ok)
+                            err = "the model returned an empty reply (no content)";
+                        log.warn("ctx", std::format("summarization_failed part={} via={}:{} attempt={}/{} err={}",
+                                                    label, tg.p->name, tg.model, attempt + 1, kSummarizeAttempts,
+                                                    err.empty() ? "n/a" : err));
+                        if (cell::net::transient_failure(http_status, err) && attempt + 1 < kSummarizeAttempts)
+                            continue;
+                        break; // deterministic failure: fall through to the next target
+                    }
+                    double sec = cell::sys::elapsed_ms(t0) / 1000.0;
+                    // prompt-injection defence: re-sanitize the summary so a re-stated
+                    // malicious instruction cannot survive into the new system message
+                    summary = cell::text::utf8_safe(cell::box::sanitize_output(summary));
+                    if (used_model)
+                        *used_model = std::format("{}:{}", tg.p->name, tg.model);
+                    log.info("ctx", std::format("summary {} chars={} time={:.2f}s tok_in={} tok_out={}",
+                                                label, summary.size(), sec,
+                                                usage_in(usage).has_value() ? std::to_string(*usage_in(usage)) : "n/a",
+                                                usage_out(usage).has_value() ? std::to_string(*usage_out(usage)) : "n/a"));
+                    cell::stats::add(h_.now().id(), std::format("{}:{}", tg.p->name, tg.model), content_chars(prompt), (long long)summary.size(), usage_in(usage), usage_out(usage), usage_total(usage), 0);
+                    return summary;
+                }
             }
-            double sec = cell::sys::elapsed_ms(t0) / 1000.0;
-            std::string summary = reply_text(reply);
-            if (summary.empty())
-                return "";
-            // prompt-injection defence: re-sanitize the summary so a re-stated
-            // malicious instruction cannot survive into the new system message
-            summary = cell::text::utf8_safe(cell::box::sanitize_output(summary));
-            if (used_model)
-                *used_model = std::format("{}:{}", p->name, model);
-            log.info("ctx", std::format("summary {} chars={} time={:.2f}s tok_in={} tok_out={}",
-                                        label, summary.size(), sec,
-                                        usage_in(usage).has_value() ? std::to_string(*usage_in(usage)) : "n/a",
-                                        usage_out(usage).has_value() ? std::to_string(*usage_out(usage)) : "n/a"));
-            cell::stats::add(h_.now().id(), std::format("{}:{}", p->name, model), content_chars(prompt), (long long)summary.size(), usage_in(usage), usage_out(usage), usage_total(usage), 0);
-            return summary;
+            return "";
         }
 
         // context compaction: keep every system message (the base prompt plus any
@@ -31860,6 +32060,10 @@ namespace cell
             // the one abort whose context is safe to auto-compact (see the end of
             // this function) — a 200-round run is exactly the context that needs it.
             bool limit_hit = false;
+            // a round failed because the provider said the context does not fit:
+            // the turn ends on an error, but the context it leaves behind is
+            // unusable as-is, so it counts as a compaction boundary too
+            bool overflow_hit = false;
             int rounds = 0;
             long long turn_tool_calls = 0;
             long long turn_thinking_entries = 0;
@@ -32033,25 +32237,37 @@ namespace cell
                     }
                     // context overflow: compress and retry immediately instead of
                     // burning retry attempts on an error that compaction can fix
-                    if (!ok && !compacted_this_round && !h_.now().qa() && cell::chat::is_context_overflow(err) &&
-                        compact(h_.now(), ev).find("context compacted") != std::string::npos)
+                    if (!ok && cell::chat::is_context_overflow(err))
                     {
-                        log.info("ctx", std::format("auto_compact_on_overflow ctx_msgs={} round={}", (long long)h_.now().msg().size(), rounds));
-                        if (ev.on_status)
-                            ev.on_status("[auto-compact on context overflow]");
-                        cell::box::reset_read_log(h_.box_context());
-                        h_.now().unload();
-                        cell::async_io::flush();
-                        if (ev.on_attempt_reset)
-                            ev.on_attempt_reset();
-                        reset_stream_state();
-                        // the transcript just shrank: re-baseline the per-turn
-                        // stats, otherwise the delta below underflows size_t
-                        before = h_.now().msg().size();
-                        in_chars = content_chars(h_.now().msg());
-                        // the compacted context may now fit: give it one more try
-                        // without counting this as a normal failed attempt
-                        continue; // retry the same round against the compacted context
+                        // the provider already said this context does not fit:
+                        // whatever happens to this round, the turn must leave a
+                        // compacted context behind (see the end of this function)
+                        overflow_hit = true;
+                        if (!compacted_this_round && !h_.now().qa())
+                        {
+                            const std::string result = compact(h_.now(), ev);
+                            if (result.find("context compacted") != std::string::npos)
+                            {
+                                compacted_this_round = true;
+                                log.info("ctx", std::format("auto_compact_on_overflow ctx_msgs={} round={}", (long long)h_.now().msg().size(), rounds));
+                                if (ev.on_status)
+                                    ev.on_status("[auto-compact on context overflow]");
+                                cell::box::reset_read_log(h_.box_context());
+                                h_.now().unload();
+                                cell::async_io::flush();
+                                if (ev.on_attempt_reset)
+                                    ev.on_attempt_reset();
+                                reset_stream_state();
+                                // the transcript just shrank: re-baseline the per-turn
+                                // stats, otherwise the delta below underflows size_t
+                                before = h_.now().msg().size();
+                                in_chars = content_chars(h_.now().msg());
+                                // the compacted context may now fit: give it one more try
+                                // without counting this as a normal failed attempt
+                                continue; // retry the same round against the compacted context
+                            }
+                            log.warn("ctx", std::format("auto_compact_on_overflow_failed round={} result={}", rounds, result));
+                        }
                     }
                     if (ui.cancelled)
                     {
@@ -32670,18 +32886,23 @@ namespace cell
             // transcript is complete and nothing can resume it, and a run that
             // burned 200 rounds is the one context that most needs compacting —
             // skipping it left the very next turn reading the same huge context.
+            // A context-overflow abort is the same kind of boundary even though the
+            // turn errored: the provider already rejected this context, so leaving
+            // it un-compacted just makes the next turn fail identically. It also
+            // bypasses the long-run / size heuristics — a window the provider
+            // reported as full never fits, whatever the character count says.
             constexpr long long kAutoCompactChars = 400 * 1024; // ≈100k tokens
             bool long_run = turn_tool_calls + turn_thinking_entries >= 3;
-            bool boundary_end = natural_end || limit_hit;
+            bool boundary_end = natural_end || limit_hit || overflow_hit;
             long long ctx_chars = boundary_end ? content_chars(h_.now().msg()) : 0;
             bool oversized = ctx_chars >= kAutoCompactChars;
-            if (cfg_.compact_auto && !h_.now().qa() && boundary_end && (long_run || oversized))
+            if (cfg_.compact_auto && !h_.now().qa() && boundary_end && (long_run || oversized || overflow_hit))
             {
                 std::string result = compact(h_.now(), ev);
                 if (result.contains("context compacted"))
                 {
-                    log.info("ctx", std::format("auto_compact tool_calls={} thinking={} chars={} msgs={} round_limit={} result={}",
-                                                turn_tool_calls, turn_thinking_entries, ctx_chars, (long long)h_.now().msg().size(), limit_hit, result));
+                    log.info("ctx", std::format("auto_compact tool_calls={} thinking={} chars={} msgs={} round_limit={} overflow={} result={}",
+                                                turn_tool_calls, turn_thinking_entries, ctx_chars, (long long)h_.now().msg().size(), limit_hit, overflow_hit, result));
                     if (ev.on_status)
                         ev.on_status(std::format("[auto-compact] {}", result));
                     cell::box::reset_read_log(h_.box_context());
@@ -32689,6 +32910,23 @@ namespace cell
                     // transcript it was working from is gone. Report both, so a
                     // frontend can offer to carry on (config::auto_continue).
                     tv.auto_compacted = true;
+                }
+                else if (result.rfind("context already small", 0) == 0)
+                {
+                    // nothing left to aggregate (an overflow compaction inside
+                    // this turn already reduced the transcript) — not a failure
+                    log.info("ctx", std::format("auto_compact_skipped chars={} msgs={} overflow={} result={}",
+                                                ctx_chars, (long long)h_.now().msg().size(), overflow_hit, result));
+                }
+                else
+                {
+                    // a silent failure here looked exactly like "auto-compact
+                    // never ran"; surface the reason so the user (and the log)
+                    // know the context is still oversized
+                    log.warn("ctx", std::format("auto_compact_failed tool_calls={} thinking={} chars={} msgs={} round_limit={} overflow={} result={}",
+                                                turn_tool_calls, turn_thinking_entries, ctx_chars, (long long)h_.now().msg().size(), limit_hit, overflow_hit, result));
+                    if (ev.on_status)
+                        ev.on_status(std::format("[auto-compact failed] {}", result));
                 }
             }
             h_.now().unload();
