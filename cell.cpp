@@ -7695,10 +7695,13 @@ namespace cell
                     t->exit_code = code;
                     final_tail = t->tail;
                 }
-                // Report completion into the spawning session as a notice so the
-                // next turn delivers it to the model via inject_notices — no
-                // more polling /tasks with a notice wait. Include exit code and
-                // output tail (bounded) so the model can judge the result.
+                // Report completion into the spawning session as a notice so
+                // the next turn delivers it to the model via inject_notices —
+                // no more polling /tasks with a notice wait. The notice is a
+                // user-role turn, so an idle agent loop is woken by it and a
+                // running turn sees it at its next round boundary. Include exit
+                // code and output tail (bounded) so the model can judge the
+                // result.
                 // A task the USER killed is reported as exactly that: the exit
                 // code alone would read as an ordinary failure and invite a
                 // pointless retry or a wait that never ends.
@@ -17086,7 +17089,11 @@ namespace cell
                     }
 
                     nlohmann::json item = m;
-                    item.erase("model"); // the per-message /export model tag: session metadata, never wire data
+                    // per-message session metadata, never wire data: the
+                    // /export model tag and the structured notice record
+                    // (frontends render it as a notice card)
+                    item.erase("model");
+                    item.erase("notice");
                     bool has_tool_calls = item.contains("tool_calls") && item["tool_calls"].is_array() &&
                                           !item["tool_calls"].empty();
                     // Anthropic-format assistant turns keep tool calls as content
@@ -18192,13 +18199,15 @@ namespace cell
                             msgs.back()["content"].push_back(blk);
                         continue;
                     }
-                    // the per-message /export model tag is session metadata: the
-                    // native wire rejects unknown message fields, so it is stripped
-                    // from the few messages that carry it
-                    if (cur->contains("model"))
+                    // the per-message /export model tag and the structured
+                    // notice record are session metadata: the native wire
+                    // rejects unknown message fields, so they are stripped
+                    // from the few messages that carry them
+                    if (cur->contains("model") || cur->contains("notice"))
                     {
                         nlohmann::json clean = *cur;
                         clean.erase("model");
+                        clean.erase("notice");
                         msgs.push_back(std::move(clean));
                     }
                     else
@@ -20714,13 +20723,13 @@ details{break-inside:avoid}
 
         // A notice is a message with a shelf life: it reports that a background
         // job finished, that another session answered, that a worker progressed.
-        // Once folded into the leading system block it is indistinguishable from
-        // session state (the base prompt, skill bodies) — and compaction keeps
-        // every system message verbatim, so a stale notice would be re-sent for
-        // the rest of the session. Each injected notice is therefore fenced with
-        // these markers, which cost nothing in context and let compaction (and
-        // anything else that wants the durable system state) drop the notice
-        // sections again. The fence is namespaced so a notice body quoting it
+        // Notices are delivered as USER-role turns now (inject_notices), so a
+        // fresh transcript carries them as ordinary conversation. Sessions
+        // written by older builds folded each notice into the leading system
+        // block between these fences; compaction keeps every system message
+        // verbatim, so the fences are kept and stripped there (the notice
+        // sections describe something that already happened and would be
+        // re-sent forever). The fence is namespaced so a notice body quoting it
         // cannot close the section early by accident.
         static constexpr std::string_view notice_fence_open = "<cell-notice>";
         static constexpr std::string_view notice_fence_close = "</cell-notice>";
@@ -26065,7 +26074,7 @@ static std::pair<std::unordered_map<std::string, std::shared_ptr<cell::tools::to
                 "Always pass 'reason': one short sentence on WHY this command is needed. The user reads it in the approval card, and in autoallow mode it is what the safety gate judges — a command that needs approval without a reason is refused.\n"
                 "There is no separate delete tool: remove files with the shell (rm / del / rmdir). In autoallow mode deleting paths inside the workspace runs without asking, and recursive/forced deletes of workspace paths are the normal way to clean build output — only a delete aimed at a filesystem root, a home directory or an OS directory is refused outright. Without autoallow, high-risk commands (rm -rf, chmod, sudo, git history rewrite, ...) take a second confirmation.\n"
                 "Several exec calls issued in ONE message run concurrently (each on its own thread) — issue independent commands together. Commands are opaque, so the engine cannot order them: never put commands that depend on each other's result or touch the same tree into one message, split them across messages instead. Every exec asks for approval unless autoallow is on; the questions are asked one at a time.\n"
-                "background=true mounts the process on its own thread instead: the call returns immediately with a task id (t1, t2, ...) and the command keeps running while you continue — use it for dev servers, watchers, long builds and anything else that would otherwise block the turn. A background task has no timeout ('timeout' is ignored) and is NOT a thread-pool job, so it never starves the tool pool; list the running ones with /tasks, read its output with /task show ID, stop it with /task kill ID (the whole process tree dies). When the task finishes you receive a notice automatically on your next turn with its exit code and output tail — do NOT poll /tasks or call the notice wait tool to wait for it; just continue your work or tell the user it is running and the result will arrive. If the USER stops that task from the task panel you get a notice saying so — it will never finish, so do not wait for it.",
+                "background=true mounts the process on its own thread instead: the call returns immediately with a task id (t1, t2, ...) and the command keeps running while you continue — use it for dev servers, watchers, long builds and anything else that would otherwise block the turn. A background task has no timeout ('timeout' is ignored) and is NOT a thread-pool job, so it never starves the tool pool; list the running ones with /tasks, read its output with /task show ID, stop it with /task kill ID (the whole process tree dies). When the task finishes you receive a notice automatically with its exit code and output tail — an idle loop is woken by it and a running turn sees it at its next round boundary, so do NOT poll /tasks or call the notice wait tool to wait for it; just continue your work or tell the user it is running and the result will arrive. If the USER stops that task from the task panel you get a notice saying so — it will never finish, so do not wait for it.",
         {{"cmd", str_prop("shell command to execute")},
          {"reason", str_prop("WHY this command is needed: one short sentence in the user's language. Shown in the approval prompt and read by the auto-approval gate; exec without it is refused")},
          {"timeout", num_prop("timeout in seconds, default 30, max 300 (ignored when background=true)")},
@@ -29597,9 +29606,18 @@ static int run_selftest()
                  "openai chat converts Responses function_call_output items to tool messages");
 
         // the per-message model tag (written so /export can name the model behind
-        // each output) is session metadata and must never reach any wire format
+        // each output) and the structured notice record (injected notices are
+        // user-role messages; frontends render the record as a notice card) are
+        // session metadata and must never reach any wire format
+        const nlohmann::json notice_meta = {{"id", "nt-1"},
+                                            {"from", "bg-task"},
+                                            {"session", ""},
+                                            {"topic", "background-task-finished"},
+                                            {"created_at", 123},
+                                            {"body", "task done"}};
         nlohmann::json tagged = nlohmann::json::array({
             {{"role", "user"}, {"content", "hi"}},
+            {{"role", "user"}, {"content", "A notice was delivered"}, {"notice", notice_meta}},
             {{"role", "assistant"}, {"content", "hello"}, {"model", "prov:model"}},
             {{"role", "assistant"},
              {"content", nlohmann::json::array({{{"type", "text"}, {"text", "blocks"}}})},
@@ -29609,21 +29627,31 @@ static int run_selftest()
              {"model", "prov:model"}},
         });
         auto tagged_chat = cell::llm::OpenAI::body("m", tagged, nlohmann::json::array(), false);
-        bool chat_model_leak = false;
+        bool chat_model_leak = false, chat_notice_leak = false;
         for (auto &m : tagged_chat["messages"])
+        {
             chat_model_leak |= m.contains("model");
-        R.expect(!chat_model_leak && tagged_chat["messages"][1].value("content", "") == "hello",
-                 "openai chat strips the per-message model tag");
+            chat_notice_leak |= m.contains("notice");
+        }
+        R.expect(!chat_model_leak && !chat_notice_leak && tagged_chat["messages"][2].value("content", "") == "hello" &&
+                     tagged_chat["messages"][1].value("content", "") == "A notice was delivered",
+                 "openai chat strips the per-message model and notice tags");
         auto tagged_anthropic = cell::llm::Anthropic::body("m", tagged, nlohmann::json::array(), false);
-        bool anthropic_model_leak = false;
+        bool anthropic_model_leak = false, anthropic_notice_leak = false;
         for (auto &m : tagged_anthropic["messages"])
+        {
             anthropic_model_leak |= m.contains("model");
-        R.expect(!anthropic_model_leak, "anthropic strips the per-message model tag");
+            anthropic_notice_leak |= m.contains("notice");
+        }
+        R.expect(!anthropic_model_leak && !anthropic_notice_leak, "anthropic strips the per-message model and notice tags");
         auto tagged_responses = cell::llm::OpenAIResponses::body("m", tagged, nlohmann::json::array(), false);
-        bool responses_model_leak = false;
+        bool responses_model_leak = false, responses_notice_leak = false;
         for (auto &it : tagged_responses["input"])
+        {
             responses_model_leak |= it.contains("model");
-        R.expect(!responses_model_leak, "responses strips the per-message model tag");
+            responses_notice_leak |= it.contains("notice");
+        }
+        R.expect(!responses_model_leak && !responses_notice_leak, "responses strips the per-message model and notice tags");
 
         // Chat Completions tool messages accept text parts only: a tool-produced
         // image must ride in a follow-up user message
@@ -31354,8 +31382,13 @@ namespace cell
             }
 
             // pending notices -> transcript (+ on_notice events); also runs at the
-            // start of every fresh turn. Returns how many were delivered.
+            // start of every fresh turn and at every round boundary. Returns how
+            // many were delivered.
             size_t inject_notices(bool report_empty, const events &ev);
+
+            // True while the live session has undelivered notices. The desktop
+            // shell consults this before spending a wake turn on an idle agent.
+            bool has_pending_notices() { return !cell::notice::peek(h_.now().id()).empty(); }
 
         private:
             // ---- request machinery -------------------------------------------
@@ -31761,19 +31794,28 @@ namespace cell
                 bool answerable = !m.from_session.empty() && m.from_session != h_.now().id();
                 if (answerable)
                     meta += " session=" + m.from_session;
-                // the notice is fenced so the time-sensitive part can be
-                // identified and dropped again on compaction (see
-                // chat::strip_notices); the fence survives the fold verbatim
-                h_.now().msg().push_back({{"role", "system"},
-                                          {"content", std::format("{}\nA notice was delivered to this session ({}). Treat it as context from the user or a supervised agent.{}\n{}\n{}",
-                                                                  cell::chat::notice_fence_open,
+                // Notices ride as USER-role messages: strict chat templates
+                // accept a system message only at the very front, while a user
+                // turn is legal at any boundary — and a user turn is exactly
+                // what keeps (or wakes) the agent loop going. The raw record
+                // travels next to the text so frontends keep rendering notice
+                // cards instead of user bubbles; like the per-message model
+                // tag, the field is stripped before any wire format.
+                h_.now().msg().push_back({{"role", "user"},
+                                          {"content", std::format("A notice was delivered to this session ({}). Treat it as context from the user or a supervised agent.{}\n{}",
                                                                   meta,
                                                                   answerable ? " You can answer its sender with the notice tool (operation=send, session=reply)." : "",
-                                                                  m.body,
-                                                                  cell::chat::notice_fence_close)}});
+                                                                  m.body)},
+                                          {"notice", {{"id", m.id},
+                                                      {"from", m.from},
+                                                      {"session", m.from_session},
+                                                      {"topic", m.topic},
+                                                      {"created_at", m.created_at},
+                                                      {"body", m.body}}}});
             }
-            // notices arrive mid-conversation: lift them into the leading system
-            // block so a chat template never sees a system message behind a user turn
+            // late SYSTEM state (a skill loaded mid-conversation, an interrupt
+            // note) still must end up in the leading block; notices no longer
+            // depend on this, they are ordinary user turns
             if (cell::chat::fold_system_messages(h_.now().msg()))
                 h_.now().note_rewrite();
             cell::sys::logger::instance().info("notice", std::format("injected count={} session={}", got.size(), h_.now().id()));
@@ -31965,12 +32007,12 @@ namespace cell
             // fold first, while the array holds only system messages, so the
             // leading block stays canonical for strict chat templates
             cell::chat::fold_system_messages(new_msgs);
-            // notices are time-sensitive: one that was folded into the leading
-            // block describes something that already happened, and compaction
-            // keeps every system message verbatim, so without this it would be
-            // carried by every later request. Strip them along with the
-            // conversation they belong to; the durable session state (base
-            // prompt, skill bodies) stays.
+            // sessions written by older builds folded their notices into the
+            // leading block; those describe something that already happened and
+            // compaction keeps every system message verbatim, so they are
+            // stripped along with the conversation they belong to. New notices
+            // are user turns and leave with the summary like any other history.
+            // The durable session state (base prompt, skill bodies) stays.
             if (cell::chat::strip_notices(new_msgs))
                 cell::sys::logger::instance().info("ctx", "notices stripped from the system block on compaction");
             if (tail_user)
@@ -31994,9 +32036,10 @@ namespace cell
                                archive.filename().string(), removed, msgs.size());
         }
 
-        // One agent turn: fold pending notices in, add the user message (a
-        // /reload resumes the interrupted turn without one), then run the
-        // LLM/tool rounds to completion. This is the only copy of the turn
+        // One agent turn: inject pending notices (user-role messages) and the
+        // user message (a /reload resumes the interrupted turn without one;
+        // an empty input with pending notices is a notice wake-up), then run
+        // the LLM/tool rounds to completion. This is the only copy of the turn
         // logic left: the REPL and the desktop shell both drive it, and every
         // console write the REPL used to perform is an event here.
         turn_view runner::run_turn(const std::string &input, bool resume_turn, const events &ev)
@@ -32038,17 +32081,31 @@ namespace cell
 
             if (!resume_turn)
             {
-                // teamwork progress / cross-session notices join the turn
-                // silently — the agent sees them without ever having to poll
-                inject_notices(false, ev);
-                h_.now().msg().push_back({{"role", "user"}, {"content", input}});
-                log.info("user", std::format("chars={} text={}", input.size(), input));
-                // a new user message supersedes an interrupted turn: it is no
-                // longer the last thing in the transcript — nothing left to resume
-                if (!h_.now().interrupt_state().empty())
+                // teamwork progress / cross-session notices join the turn as
+                // user-role messages — the agent sees them without ever having
+                // to poll, and the user turn is what wakes an idle loop
+                const size_t injected = inject_notices(false, ev);
+                if (!input.empty())
                 {
-                    log.info("llm", std::format("interrupt_cleared id={} why=new user input", h_.now().id()));
-                    h_.now().clear_interrupt();
+                    h_.now().msg().push_back({{"role", "user"}, {"content", input}});
+                    log.info("user", std::format("chars={} text={}", input.size(), input));
+                    // a new user message supersedes an interrupted turn: it is no
+                    // longer the last thing in the transcript — nothing left to resume
+                    if (!h_.now().interrupt_state().empty())
+                    {
+                        log.info("llm", std::format("interrupt_cleared id={} why=new user input", h_.now().id()));
+                        h_.now().clear_interrupt();
+                    }
+                }
+                else if (injected == 0)
+                {
+                    // a notice wake-up with nothing left to deliver (another
+                    // reader drained the queue, or the session changed since it
+                    // was queued): end without spending a request
+                    log.info("notice", std::format("wake turn had no pending notices session={}", h_.now().id()));
+                    if (ev.on_turn_end)
+                        ev.on_turn_end(tv);
+                    return tv;
                 }
             }
 
@@ -32098,6 +32155,13 @@ namespace cell
                         // round (below), so the usage delta stays correct.
                     }
                 }
+                // Notices that arrived while the previous round ran join at
+                // this same clean boundary, as user-role messages (the first
+                // round re-drains the queue the pre-turn injection already
+                // emptied; a resume turn picks them up here instead). A turn
+                // that is running must not make a finished background task
+                // wait for its successor.
+                inject_notices(false, ev);
                 if (++rounds > kMaxRoundsPerTurn)
                 {
                     log.warn("llm", std::format("turn aborted at the {} round limit", kMaxRoundsPerTurn));
@@ -32211,8 +32275,8 @@ namespace cell
                     };
                     ++llm_requests_;
                     // last line of defence: whatever injected a system message
-                    // (a notice, a skill, an interrupt, an old transcript read
-                    // back from disk) must not leave it behind the conversation
+                    // (a skill, an interrupt, an old transcript read back from
+                    // disk) must not leave it behind the conversation
                     if (cell::chat::fold_system_messages(h_.now().msg()))
                         h_.now().note_rewrite();
                     http_status = 0;
